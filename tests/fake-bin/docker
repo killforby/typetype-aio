@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# Test double for the docker CLI. It records every call, answers the questions
+# the launcher asks, and hands "docker compose config" to the real Compose so
+# that the generated files are checked by the real thing.
+set -euo pipefail
+
+: "${FAKE_DIR:?}"
+REAL_DOCKER="${REAL_DOCKER:-/usr/bin/docker}"
+printf '%s\n' "$*" >>"${FAKE_DIR}/calls.log"
+
+format_of() {
+  local previous=""
+  for arg in "$@"; do
+    if [[ "${previous}" == "--format" ]]; then
+      printf '%s' "${arg}"
+      return
+    fi
+    previous="${arg}"
+  done
+}
+
+case "${1:-}" in
+  version)
+    echo "29.0.0"
+    ;;
+  inspect)
+    format="$(format_of "$@")"
+    target=""
+    for arg in "$@"; do
+      case "${arg}" in inspect | --type | container | --format) ;; *) [[ "${arg}" == "${format}" ]] || target="${arg}" ;; esac
+    done
+    if [[ -z "${format}" ]]; then
+      [[ "${target}" == "${FAKE_SELF:-selfid}" ]]
+    elif [[ "${format}" == *".Image"* ]]; then
+      echo "sha256:fakeimage"
+    elif [[ "${format}" == *".Mounts"* ]]; then
+      destination="$(sed -n 's/.*eq \.Destination "\([^"]*\)".*/\1/p' <<<"${format}")"
+      grep -F "${destination}=" "${FAKE_DIR}/mounts" 2>/dev/null | head -n 1 | cut -d= -f2- || true
+    elif [[ "${format}" == *"Health"* ]]; then
+      echo "${FAKE_HEALTH:-healthy}"
+    fi
+    ;;
+  run)
+    cat "${FAKE_DIR}/probe" 2>/dev/null || true
+    ;;
+  ps)
+    if [[ "$*" == *"compose.service=postgres"* ]]; then
+      [[ ! -f "${FAKE_DIR}/bundled-postgres" ]] || echo "pgid"
+    elif [[ "$*" == *"compose.service=typetype"* ]]; then
+      [[ "${FAKE_WEB_RUNNING:-0}" == "1" ]] && echo "webid"
+    elif [[ "$*" == *"compose.project="* && "$*" == *".Label"* ]]; then
+      printf 'c1 typetype\nc2 postgres\nc3 typetype-token\n'
+    elif [[ "$*" == *"compose.project="* ]]; then
+      # Containers of a stop that has not finished yet.
+      [[ ! -f "${FAKE_DIR}/still-stopping" ]] || printf 'c1\nc2\nc3\n'
+    fi
+    ;;
+  stop | rm)
+    ;;
+  volume)
+    name="${*: -1}"
+    case "${2:-}" in
+      inspect)
+        format="$(format_of "$@")"
+        name=""
+        for arg in "${@:3}"; do
+          [[ "${arg}" == "--format" || "${arg}" == "${format}" ]] || name="${arg}"
+        done
+        line="$(grep "^${name}|" "${FAKE_DIR}/volumes" 2>/dev/null | head -n 1 || true)"
+        [[ -n "${line}" ]] || exit 1
+        if [[ "${format}" == *'"type"'* ]]; then
+          cut -d'|' -f2 <<<"${line}"
+        elif [[ "${format}" == *'"device"'* ]]; then
+          cut -d'|' -f3 <<<"${line}"
+        fi
+        ;;
+      rm)
+        grep -v "^${name}|" "${FAKE_DIR}/volumes" >"${FAKE_DIR}/volumes.tmp" || true
+        mv "${FAKE_DIR}/volumes.tmp" "${FAKE_DIR}/volumes"
+        ;;
+    esac
+    ;;
+  compose)
+    shift
+    globals=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --project-directory | --env-file | -f | --profile | -p)
+          globals+=("$1" "$2")
+          shift 2
+          ;;
+        *) break ;;
+      esac
+    done
+    sub="${1:-}"
+    [[ $# -eq 0 ]] || shift
+    # What the launcher gave Compose besides the files: nothing of its own
+    # settings may be in there.
+    env | sort >"${FAKE_DIR}/compose-env"
+    # A real Docker refuses to start anything from a stack definition that is
+    # not valid: so does this one, whoever calls it and with whatever files.
+    case "${sub}" in
+      up | run)
+        if ! problem="$("${REAL_DOCKER}" compose "${globals[@]}" --profile init config -q 2>&1)"; then
+          echo "${problem}" >&2
+          echo "invalid: ${problem}" >>"${FAKE_DIR}/calls.log"
+          exit 1
+        fi
+        ;;
+    esac
+    case "${sub}" in
+      version) echo "Docker Compose version v5.0.0-fake" ;;
+      config)
+        # Also keep what this very call resolves to, with the environment the
+        # launcher gave it: that is what a real "up" would create.
+        "${REAL_DOCKER}" compose "${globals[@]}" --profile init --profile bundled-database config --format json \
+          >"${FAKE_DIR}/launcher-resolved.json" 2>/dev/null || true
+        exec "${REAL_DOCKER}" compose "${globals[@]}" config "$@"
+        ;;
+      pull) [[ "${FAKE_PULL_FAIL:-0}" != "1" ]] ;;
+      run)
+        if [[ "$*" == *"typetype-aio database check"* ]]; then
+          cat "${FAKE_DIR}/dbprobe"
+        elif [[ "$*" == *"pg_dump"* ]]; then
+          echo "-- fake dump of the external database"
+        else
+          printf '%s' "${@: -1}" >"${FAKE_DIR}/init-script"
+          [[ ! -f "${FAKE_DIR}/init-fails" ]]
+        fi
+        ;;
+      up)
+        if [[ "$*" == *"--wait"* && "$*" != *" postgres" && "$*" != *" garage" ]]; then
+          [[ "${FAKE_UP_FAIL:-0}" != "1" ]] || exit 1
+          if [[ -f "${FAKE_DIR}/up-fails-once" ]]; then
+            rm -f "${FAKE_DIR}/up-fails-once"
+            exit 1
+          fi
+        fi
+        ;;
+      exec)
+        case "$*" in
+          *"/garage status"*)
+            if [[ -f "${FAKE_DIR}/garage-ready" ]]; then echo "HEALTHY NODES"; else echo "NO ROLE ASSIGNED"; fi
+            ;;
+          *"/garage node id"*) echo "249443009323752e2de3c8f5a94b802a398475d55cd96fd75f0860b8d80282f5@127.0.0.1:3901" ;;
+          *"/garage layout show"*) echo "Current cluster layout version: 0" ;;
+          *"/garage layout assign"*) echo "Connection established to 249443009323752e" ;;
+          *"/garage layout apply"*) touch "${FAKE_DIR}/garage-ready" ;;
+          *"/garage bucket info"* | *"/garage key info"*) exit 1 ;;
+          *"/garage bucket allow"*) [[ ! -f "${FAKE_DIR}/garage-fails" ]] ;;
+          *"pg_dump"*) echo "-- fake dump of the bundled database" ;;
+          *) ;;
+        esac
+        ;;
+      ps)
+        if [[ "$*" == *"-q"* ]]; then
+          echo "webid"
+        elif [[ "$*" == *".ExitCode"* ]]; then
+          printf 'typetype-token exited 137 \ntypetype exited 0 \ngarage running 0 healthy\ntypetype-server created 0 \n'
+        elif [[ "$*" == *"--format"* ]]; then
+          printf 'typetype=running/healthy\ntypetype-server=running/healthy\n'
+        else
+          echo "NAME STATUS"
+        fi
+        ;;
+      logs | down | restart | rm) ;;
+      *) ;;
+    esac
+    ;;
+  *) ;;
+esac

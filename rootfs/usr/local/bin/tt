@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# TypeType AIO - launcher and helper commands.
+# Unofficial project, not affiliated with TypeType.
+set -Eeuo pipefail
+
+# shellcheck source=rootfs/opt/typetype-aio/lib.sh
+source "${TYPETYPE_AIO_HOME:-/opt/typetype-aio}/lib.sh"
+
+STEP_PID=""
+
+usage() {
+  cat <<'EOF'
+TypeType AIO commands (run them with: docker exec -it TypeType-AIO tt COMMAND)
+
+  status              State of every container of the stack
+  logs [SERVICE]      Last lines of the logs (add -f to follow)
+  restart [SERVICE]   Restart the stack, or one service
+  update              Download the images again and recreate what changed
+  backup              Save the database to the backups folder of appdata
+  down                Stop and remove the stack containers (the data is kept)
+  compose ARGS...     Run any "docker compose" command against the stack
+  version             Versions of the launcher and of TypeType
+EOF
+}
+
+# Runs a long step in the background and waits for it, so that a stop request
+# is handled at once instead of after the step.
+run_step() {
+  "$@" &
+  STEP_PID=$!
+  local status=0
+  wait "${STEP_PID}" || status=$?
+  STEP_PID=""
+  return ${status}
+}
+
+pause() {
+  sleep "$1" &
+  wait $! || true
+}
+
+shutdown_stack() {
+  case "${STACK_ON_EXIT:-stop}" in
+    keep)
+      log "STACK_ON_EXIT=keep: the TypeType containers stay up."
+      ;;
+    down)
+      log "Stopping and removing the TypeType containers (the data is kept)..."
+      stop_stack_containers
+      compose down --remove-orphans >/dev/null 2>&1 || true
+      ;;
+    *)
+      log "Stopping the TypeType containers..."
+      stop_stack_containers
+      ;;
+  esac
+}
+
+# See stop_stack_containers: gives a stop that is still going on the time to end.
+wait_for_previous_stop() {
+  local deadline
+  [[ -f "${STOP_MARKER}" ]] || return 0
+  deadline="$(cat "${STOP_MARKER}" 2>/dev/null || true)"
+  if [[ "${deadline}" =~ ^[0-9]+$ ]] && (($(date +%s) < deadline)) && [[ -n "$(stack_container_ids)" ]]; then
+    log "The previous stop is still finishing: waiting for the containers to be down..."
+    while (($(date +%s) < deadline)) && [[ -n "$(stack_container_ids)" ]]; do
+      pause 1
+    done
+  fi
+  rm -f "${STOP_MARKER}"
+}
+
+# Starts everything and waits until it is healthy. A start that fails at once
+# is tried a second time: a container that stopped in the meantime is simply
+# started again. A start that fails after a long wait is a real problem.
+start_services() {
+  local timeout="$1" began
+  began="$(date +%s)"
+  run_step compose up -d --remove-orphans --wait --wait-timeout "${timeout}" && return 0
+  (($(date +%s) - began < 120)) || return 1
+  warn "Some services did not start. Trying once more..."
+  pause "${UP_RETRY_DELAY:-5}"
+  run_step compose up -d --remove-orphans --wait --wait-timeout "${timeout}"
+}
+
+on_term() {
+  trap '' TERM INT
+  log "Stop requested."
+  [[ -z "${STEP_PID}" ]] || kill "${STEP_PID}" 2>/dev/null || true
+  if [[ ${#COMPOSE_CMD[@]} -gt 0 ]]; then
+    shutdown_stack
+  fi
+  log "Bye."
+  exit 0
+}
+
+snapshot_state() {
+  compose ps -a --format '{{.Service}}={{.State}}{{if .Health}}/{{.Health}}{{end}}' 2>/dev/null | sort | tr '\n' ' ' || true
+}
+
+# Reports a change of state of any container, without copying their logs.
+watch_stack() {
+  local previous current
+  previous="$(snapshot_state)"
+  while true; do
+    pause "${WATCH_INTERVAL:-60}"
+    current="$(snapshot_state)"
+    if [[ "${current}" != "${previous}" ]]; then
+      log "State of the stack: ${current:-no container}"
+      previous="${current}"
+    fi
+  done
+}
+
+follow_logs() {
+  while true; do
+    compose logs -f --no-color --tail 0 &
+    STEP_PID=$!
+    wait "${STEP_PID}" || true
+    STEP_PID=""
+    pause 15
+  done
+}
+
+verify_components() {
+  local endpoint failed=0 endpoints=("" "/web" "/server" "/token" "/downloader")
+  [[ ${TWITCH_ON} -eq 1 ]] && endpoints+=("/live")
+  for endpoint in "${endpoints[@]}"; do
+    if ! compose exec -T typetype wget -q -T 10 -O /dev/null "http://127.0.0.1/api/version${endpoint}" 2>/dev/null; then
+      warn "The component behind /api/version${endpoint} does not answer yet."
+      failed=1
+    fi
+  done
+  return ${failed}
+}
+
+cmd_launch() {
+  local fresh=0 previous_version="" wait_timeout=180
+
+  trap on_term TERM INT
+
+  log "TypeType AIO (launcher ${TYPETYPE_AIO_VERSION:-dev}, bundled TypeType $(bundled_version))"
+  log "Unofficial launcher: it installs and updates the official TypeType containers."
+
+  require_docker
+  load_settings
+  resolve_host_dirs
+  log "Folders on the server:"
+  log "  configuration and keys: ${HOST_CONFIG_DIR}"
+  if [[ "${DB_MODE}" == "external" ]]; then
+    log "  database: your PostgreSQL at ${DB_HOST}:${DB_PORT}, database ${DB_NAME}"
+  else
+    log "  database: ${HOST_DIR[database]}"
+  fi
+  log "  backups: ${HOST_DIR[backups]}"
+  log "  downloads: ${HOST_DIR[downloads]}"
+  [[ ${RECOMMENDER_ON} -eq 0 ]] || log "  recommendation model: ${HOST_DIR[models]}"
+  if [[ ${REDIS_ON} -eq 1 ]]; then log "Cache: Redis"; else log "Cache: Dragonfly"; fi
+
+  prepare_dirs
+  wait_for_previous_stop
+  sync_stack_files
+  previous_version="$(get_env_var "${ENV_FILE}" "TYPETYPE_VERSION")"
+  if ensure_env_file; then
+    fresh=1
+    log "First start: created the configuration."
+  fi
+  ensure_secrets
+
+  probe_host "${WEB_PORT}"
+  build_origins "${WEB_PORT}"
+  apply_settings
+  write_aio_compose
+  build_compose_cmd
+
+  compose config -q || die "The stack definition is not valid. If you use docker-compose.override.yml, check it first."
+  reconcile_volumes
+
+  if [[ "${HOST_PORT_STATE}" == "busy" && -z "$(docker ps -q \
+    --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+    --filter "label=com.docker.compose.service=typetype" 2>/dev/null)" ]]; then
+    warn "Port ${WEB_PORT} already seems to be in use on this server. If the start fails, pick another TYPETYPE_WEB_PORT."
+  fi
+
+  log "Downloading the TypeType ${STACK_VERSION} images (the first time takes a few minutes)..."
+  run_step pull_images || true
+
+  if [[ "${DB_MODE}" == "external" ]]; then
+    remove_bundled_database_container
+    log "Checking your PostgreSQL server..."
+    run_step check_external_database || exit 1
+  fi
+
+  if [[ ${fresh} -eq 0 && -n "${previous_version}" && "${previous_version}" != "${STACK_VERSION}" ]]; then
+    log "TypeType goes from ${previous_version} to ${STACK_VERSION}."
+    if is_true "${BACKUP_BEFORE_UPDATE:-true}" &&
+      [[ "${DB_MODE}" == "external" || -e "${LOCAL_DIR[database]}/PG_VERSION" ]]; then
+      run_step backup_database "before-${STACK_VERSION}" || warn "Could not save the database before the update. Going on."
+    fi
+  fi
+
+  log "Preparing the secrets and the databases..."
+  if ! run_step run_init; then
+    show_diagnostics
+    if [[ "${DB_MODE}" == "external" ]]; then
+      die "The preparation step failed. See the lines above: with your own PostgreSQL, the usual cause is a user that may not create a database or the vector extension."
+    fi
+    die "The preparation step failed. See the lines above."
+  fi
+
+  if [[ ${RECOMMENDER_ON} -eq 1 ]]; then
+    wait_timeout=900
+    log "Starting the services. With recommendations, the first start downloads a language model and can take several minutes..."
+  else
+    log "Starting the services..."
+  fi
+  if start_services "${wait_timeout}"; then
+    log "Preparing the storage of downloads..."
+    run_step bootstrap_garage || warn "Could not prepare the storage of downloads. Watching works, downloading may not."
+    run_step verify_components || true
+    print_access
+  else
+    warn "Some services did not become healthy in time."
+    show_diagnostics
+    run_step bootstrap_garage || warn "Could not prepare the storage of downloads."
+    warn "The launcher stays up so that you can read the logs: docker exec -it TypeType-AIO tt logs"
+    print_access "Once every service is up, TypeType ${STACK_VERSION} will be here:"
+  fi
+
+  if is_true "${FOLLOW_LOGS:-false}"; then
+    follow_logs
+  else
+    watch_stack
+  fi
+}
+
+cmd_health() {
+  load_runtime_state
+  local id status
+  id="$(web_container)"
+  [[ -n "${id}" ]] || exit 1
+  status="$(docker inspect --type container "${id}" --format '{{.State.Health.Status}}' 2>/dev/null || true)"
+  [[ "${status}" == "healthy" ]]
+}
+
+cmd_update() {
+  load_runtime_state
+  pull_images
+  compose up -d --remove-orphans --wait --wait-timeout 900
+  compose ps
+}
+
+main() {
+  local command="${1:-help}"
+  [[ $# -eq 0 ]] || shift
+  case "${command}" in
+    launch) cmd_launch ;;
+    health) cmd_health ;;
+    status)
+      load_runtime_state
+      compose ps -a
+      ;;
+    logs)
+      load_runtime_state
+      if [[ $# -eq 0 ]]; then
+        compose logs --no-color --tail 100
+      else
+        compose logs --no-color --tail 200 "$@"
+      fi
+      ;;
+    restart)
+      load_runtime_state
+      compose restart "$@"
+      ;;
+    update) cmd_update ;;
+    backup)
+      load_runtime_state
+      backup_database manual || die "The backup failed."
+      ;;
+    down)
+      load_runtime_state
+      compose down --remove-orphans
+      log "The containers are removed. The data is still in the appdata folder."
+      ;;
+    compose)
+      load_runtime_state
+      compose "$@"
+      ;;
+    version)
+      echo "Launcher version:  ${TYPETYPE_AIO_VERSION:-dev}"
+      echo "Launcher revision: ${TYPETYPE_AIO_REVISION:-dev}"
+      echo "Bundled TypeType:  $(bundled_version)"
+      [[ ! -f "${ENV_FILE}" ]] || echo "Running TypeType:  $(get_env_var "${ENV_FILE}" "TYPETYPE_VERSION")"
+      ;;
+    help | -h | --help) usage ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

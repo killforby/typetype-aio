@@ -1,0 +1,173 @@
+name: Build image
+
+# Builds the launcher image for one TypeType version and publishes it to the
+# GitHub container registry.
+#  - every day: packages the latest TypeType release, if it is not published yet;
+#  - on a change of the launcher itself: rebuilds the latest release;
+#  - by hand: any version (Actions tab, "Build image", "Run workflow").
+#
+# Two kinds of GitHub releases come out of it, both created here:
+#  - "TypeType X.Y.Z" (tag vX.Y.Z), the first time a TypeType version is packaged;
+#  - "Launcher X.Y.Z" (tag launcher-X.Y.Z), the first time a launcher version is
+#    built. The launcher version and the text of that release come from
+#    CHANGELOG.md: see MAINTENANCE.md.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - rootfs/**
+      - tests/**
+      - tools/**
+      - CHANGELOG.md
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "TypeType version to package, such as 1.24.1 (empty: the latest release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild even when this version is already published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # A file added through the GitHub website loses its executable bit.
+      - name: Make the scripts executable
+        run: chmod +x tests/run.sh tests/fake-bin/docker tools/changelog.sh rootfs/usr/local/bin/tt
+
+      - name: Choose the version
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          latest="$(gh api repos/TypeType-Video/TypeType/releases/latest --jq .tag_name)"
+          latest="${latest#v}"
+          version="${WANTED#v}"
+          [ -n "${version}" ] || version="${latest}"
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"${version}"; then
+            echo "Not a release version: ${version}" >&2
+            exit 1
+          fi
+          image="ghcr.io/$(printf '%s/%s' "${OWNER}" "${REPO}" | tr '[:upper:]' '[:lower:]')"
+          published=false
+          if gh release view "v${version}" >/dev/null 2>&1; then published=true; fi
+          build=true
+          if [ "${EVENT}" = "schedule" ] && [ "${published}" = "true" ]; then build=false; fi
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ "${published}" = "true" ] && [ "${FORCE}" != "true" ]; then build=false; fi
+          tags="${image}:${version}"
+          is_latest=false
+          if [ "${version}" = "${latest}" ]; then
+            is_latest=true
+            tags="${tags},${image}:latest"
+          fi
+          launcher="$(tools/changelog.sh version)"
+          launcher_published=false
+          if gh release view "launcher-${launcher}" >/dev/null 2>&1; then launcher_published=true; fi
+          {
+            echo "version=${version}"
+            echo "image=${image}"
+            echo "tags=${tags}"
+            echo "published=${published}"
+            echo "build=${build}"
+            echo "is_latest=${is_latest}"
+            echo "launcher=${launcher}"
+            echo "launcher_published=${launcher_published}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "TypeType ${version} (latest: ${latest}), already published: ${published}, build: ${build}"
+          echo "Launcher ${launcher}, already published: ${launcher_published}"
+
+      - name: Fetch the TypeType files of that version
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          git clone --depth 1 --branch "v${{ steps.plan.outputs.version }}" \
+            https://github.com/TypeType-Video/TypeType.git "${RUNNER_TEMP}/typetype"
+
+      # Stops the build when a TypeType change no longer fits the launcher.
+      - name: Test the launcher against that version
+        if: steps.plan.outputs.build == 'true'
+        run: tests/run.sh "${RUNNER_TEMP}/typetype"
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.plan.outputs.build == 'true'
+
+      - uses: docker/login-action@v4
+        if: steps.plan.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/build-push-action@v7
+        if: steps.plan.outputs.build == 'true'
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.plan.outputs.tags }}
+          build-args: |
+            TYPETYPE_VERSION=${{ steps.plan.outputs.version }}
+            AIO_VERSION=${{ steps.plan.outputs.launcher }}
+            AIO_REVISION=${{ github.sha }}
+
+      - name: Publish the TypeType release
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          LAUNCHER: ${{ steps.plan.outputs.launcher }}
+          IS_LATEST: ${{ steps.plan.outputs.is_latest }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          {
+            printf 'Launcher image for TypeType %s: `%s:%s`, built with launcher %s.\n\n' \
+              "${VERSION}" "${IMAGE}" "${VERSION}" "${LAUNCHER}"
+            printf 'What changed in TypeType: https://github.com/TypeType-Video/TypeType/releases/tag/v%s\n' "${VERSION}"
+          } > "${RUNNER_TEMP}/typetype-notes.md"
+          latest_flag="--latest"
+          [ "${IS_LATEST}" = "true" ] || latest_flag="--latest=false"
+          gh release create "v${VERSION}" --target "${GITHUB_SHA}" "${latest_flag}" \
+            --title "TypeType ${VERSION}" --notes-file "${RUNNER_TEMP}/typetype-notes.md"
+
+      # Only when the image tagged "latest" was just rebuilt with that launcher.
+      - name: Publish the launcher release
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.is_latest == 'true' && steps.plan.outputs.launcher_published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          LAUNCHER: ${{ steps.plan.outputs.launcher }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          {
+            tools/changelog.sh notes "${LAUNCHER}"
+            printf '\n---\n\nImage: `%s:latest`, built for TypeType %s.\n' "${IMAGE}" "${VERSION}"
+          } > "${RUNNER_TEMP}/launcher-notes.md"
+          gh release create "launcher-${LAUNCHER}" --target "${GITHUB_SHA}" --latest \
+            --title "Launcher ${LAUNCHER}" --notes-file "${RUNNER_TEMP}/launcher-notes.md"
