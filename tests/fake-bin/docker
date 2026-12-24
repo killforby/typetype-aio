@@ -31,6 +31,11 @@ case "${1:-}" in
     done
     if [[ -z "${format}" ]]; then
       [[ "${target}" == "${FAKE_SELF:-selfid}" ]]
+    elif [[ "${format}" == *"com.docker.compose.project"* ]]; then
+      # Who owns a container name. The containers that exist besides the ones
+      # of the test are listed in fake/containers, as name|project|service.
+      [[ -f "${FAKE_DIR}/containers" ]] || exit 1
+      awk -F'|' -v name="${target}" '$1 == name { print $2 "/" $3; found = 1; exit } END { exit !found }' "${FAKE_DIR}/containers"
     elif [[ "${format}" == *".Image"* ]]; then
       echo "sha256:fakeimage"
     elif [[ "${format}" == *".Mounts"* ]]; then
@@ -48,6 +53,11 @@ case "${1:-}" in
       [[ ! -f "${FAKE_DIR}/bundled-postgres" ]] || echo "pgid"
     elif [[ "$*" == *"compose.service=typetype"* ]]; then
       [[ "${FAKE_WEB_RUNNING:-0}" == "1" ]] && echo "webid"
+    elif [[ "$*" == *".Names"* ]]; then
+      # Names of the containers of the stack, from fake/containers.
+      project="$(sed -n 's/.*compose\.project=\([^ ]*\).*/\1/p' <<<"$*")"
+      [[ ! -f "${FAKE_DIR}/containers" ]] ||
+        awk -F'|' -v project="${project}" '$2 == project { print $1 "|" $3 }' "${FAKE_DIR}/containers"
     elif [[ "$*" == *"compose.project="* && "$*" == *".Label"* ]]; then
       printf 'c1 typetype\nc2 postgres\nc3 typetype-token\n'
     elif [[ "$*" == *"compose.project="* ]]; then

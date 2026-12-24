@@ -20,6 +20,23 @@ LAUNCHER_LABEL="io.github.typetype-aio.role"
 DEFAULT_ICON_URL="https://raw.githubusercontent.com/killforby/typetype-aio/main/icon.png"
 DB_CHECK_MARKER="typetype-aio database check"
 
+# Name of each container in the Docker tab: the prefix (TypeType unless
+# CONTAINER_PREFIX says otherwise), a dash, and the word below. The names stay
+# short on purpose: the Unraid dashboard cuts a long one. Inside the stack the
+# containers still reach each other by the name of their service, on the left.
+# The init job is not listed: it only lives for the few seconds it runs.
+declare -A CONTAINER_SUFFIX=(
+  [typetype]="Web"
+  [typetype-server]="Server"
+  [typetype-token]="Token"
+  [typetype-downloader]="Downloader"
+  [typetype-live]="Twitch"
+  [typetype-recommender]="Recs"
+  [postgres]="Database"
+  [dragonfly]="Cache"
+  [garage]="Storage"
+)
+
 # Folders the user can place where they want. For each: the mount point inside
 # this container, and the place used under /config when nothing is mapped.
 declare -A MOUNT_POINT=(
@@ -70,6 +87,7 @@ HOST_IPS=()
 HOST_PORT_STATE=""
 INSECURE_COOKIES="true"
 ICON_URL=""
+NAME_PREFIX="TypeType"
 WEB_PORT=""
 STACK_VERSION=""
 TWITCH_ON=0
@@ -419,6 +437,9 @@ load_settings() {
   STACK_VERSION="${TYPETYPE_VERSION:-}"
   [[ -n "${STACK_VERSION}" ]] || STACK_VERSION="$(bundled_version)"
   [[ "${STACK_VERSION}" =~ ^[A-Za-z0-9._-]+$ ]] || die "TYPETYPE_VERSION holds unexpected characters: '${STACK_VERSION}'."
+  NAME_PREFIX="${CONTAINER_PREFIX:-TypeType}"
+  [[ "${NAME_PREFIX}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ ]] ||
+    die "CONTAINER_PREFIX may hold up to 32 letters, digits, dots, dashes and underscores, and starts with a letter or a digit, got '${NAME_PREFIX}'."
   TWITCH_ON=0
   RECOMMENDER_ON=0
   is_true "${TWITCH_ENABLED:-true}" && TWITCH_ON=1
@@ -746,9 +767,51 @@ volume_block() {
     "${name}" "$(yaml_quote "${device}")"
 }
 
-# Labels and extra environment of one service.
+container_name_of() {
+  printf '%s-%s' "${NAME_PREFIX}" "${CONTAINER_SUFFIX[$1]}"
+}
+
+# The services that get a container with the current settings.
+active_services() {
+  local list=(typetype typetype-server typetype-token typetype-downloader dragonfly garage)
+  [[ "${DB_MODE}" == "external" ]] || list+=(postgres)
+  [[ ${TWITCH_ON} -eq 0 ]] || list+=(typetype-live)
+  [[ ${RECOMMENDER_ON} -eq 0 ]] || list+=(typetype-recommender)
+  printf '%s\n' "${list[@]}"
+}
+
+# A container name exists only once on a server. When a name the stack needs
+# belongs to a container that is not part of it, Docker would refuse the start
+# with a message that does not help: stop before, and say what to do.
+check_container_names() {
+  local service name owner
+  while IFS= read -r service; do
+    name="$(container_name_of "${service}")"
+    owner="$(docker inspect --type container "${name}" \
+      --format '{{index .Config.Labels "com.docker.compose.project"}}/{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null)" || continue
+    [[ "${owner}" != "${COMPOSE_PROJECT_NAME}/${service}" ]] || continue
+    die "A container named ${name} already exists on this server and is not part of this TypeType install. Rename or remove it, or give the TypeType containers other names with CONTAINER_PREFIX (\"Container names\" in the Unraid template)."
+  done < <(active_services)
+}
+
+# Containers of an earlier start that carry another name are recreated by
+# Compose under the new one. In the Docker tab that looks like a new install,
+# so the log says what is going on.
+announce_renames() {
+  local name service renamed=0
+  while IFS='|' read -r name service; do
+    [[ -n "${service}" && -n "${CONTAINER_SUFFIX[${service}]:-}" ]] || continue
+    [[ "${name}" == "$(container_name_of "${service}")" ]] || renamed=1
+  done < <(docker ps -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+    --format '{{.Names}}|{{.Label "com.docker.compose.service"}}' 2>/dev/null || true)
+  [[ ${renamed} -eq 0 ]] ||
+    log "The TypeType containers get new names ($(container_name_of typetype), $(container_name_of typetype-server) and so on). They are recreated under them: the data is not touched."
+}
+
+# Name, labels and extra environment of one service.
 service_details() {
   local service="$1" i printed=0
+  printf '    container_name: %s\n' "$(yaml_quote "$(container_name_of "${service}")")"
   printf '    labels:\n      net.unraid.docker.icon: %s\n      io.github.typetype-aio.stack: "true"\n' "$(yaml_quote "${ICON_URL}")"
   [[ "${service}" != "typetype" ]] || printf '      net.unraid.docker.webui: "http://[IP]:[PORT:80]/"\n'
   for i in "${!EXTRA_ENV_SERVICE[@]}"; do
@@ -765,6 +828,7 @@ service_details() {
 #  - the diagnostic ports of Server, Token and Garage are not published, so
 #    they cannot collide with other containers of the host;
 #  - the init job gets its script as its command instead of a host file;
+#  - the containers get a short name that says what they are;
 #  - the containers show the TypeType icon in the Unraid Docker tab;
 #  - the settings the official file does not hand over reach their container;
 #  - with an external database, the bundled PostgreSQL is not started;

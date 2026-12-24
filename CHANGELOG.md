@@ -8,6 +8,17 @@ The newest version comes first. Versions follow `MAJOR.MINOR.PATCH`:
 PATCH for a fix, MINOR for something new that needs no action from you,
 MAJOR when you have to do something before or after updating.
 
+## [1.1.0] - 2026-12-24
+
+### Changed
+
+- The TypeType containers have short names that say what they are: `TypeType-Web`, `TypeType-Server`, `TypeType-Token`, `TypeType-Downloader`, `TypeType-Twitch`, `TypeType-Recs`, `TypeType-Database`, `TypeType-Cache` and `TypeType-Storage`, instead of `typetype-aio-...-1`. On an existing install, the containers are recreated under their new names on the next start. The data is not touched.
+
+### Added
+
+- Setting "Container names" (`CONTAINER_PREFIX`) to change the first part of those names.
+- The launcher stops with an explanation when one of those names is already used by another container.
+
 ## [1.0.0] - 2026-12-24
 
 First public version.

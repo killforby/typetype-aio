@@ -252,6 +252,21 @@ l = services['typetype']['labels']
 assert l['net.unraid.docker.webui'] == 'http://[IP]:[PORT:80]/'
 assert l['net.unraid.docker.icon'].endswith('/icon.png')
 " <"${dir}/resolved.json"
+check "gives each container a short name that says what it is" json_check "
+want = {
+  'typetype': 'TypeType-Web', 'typetype-server': 'TypeType-Server', 'typetype-token': 'TypeType-Token',
+  'typetype-downloader': 'TypeType-Downloader', 'typetype-live': 'TypeType-Twitch',
+  'typetype-recommender': 'TypeType-Recs', 'postgres': 'TypeType-Database', 'dragonfly': 'TypeType-Cache',
+  'garage': 'TypeType-Storage',
+}
+got = {n: s.get('container_name') for n, s in services.items()}
+# The init job only lives for a few seconds: it keeps the name Compose gives it.
+assert got.pop('typetype-init') is None, got
+assert got == want, got
+# The Unraid dashboard cuts a name from about 20 characters on.
+assert all(len(name) <= 19 for name in want.values()), want
+" <"${dir}/resolved.json"
+check_not "says nothing about new names on a first start" grep -q "get new names" "${dir}/out.log"
 for folder in data/postgres data/secrets data/garage-config data/garage-meta data/recommender-models stack backups; do
   check "creates ${folder}" test -d "${dir}/config/${folder}"
 done
@@ -667,6 +682,46 @@ check_not "starts nothing after a failed init" grep -q " up -d --remove-orphans"
 dir="$(new_case badcache)"
 status="$(launch "${dir}" CACHE_ENGINE=memcached)"
 check "refuses an unknown cache" test "${status}" = "1"
+
+# ---------------------------------------------------------------------------
+CASE="container names"
+# fake/containers lists the containers that already exist: name|project|service.
+dir="$(new_case renamed)"
+printf '%s\n' 'typetype-aio-typetype-1|typetype-aio|typetype' 'typetype-aio-postgres-1|typetype-aio|postgres' \
+  'typetype-aio-typetype-init-run-0123456789ab|typetype-aio|typetype-init' >"${dir}/fake/containers"
+status="$(launch "${dir}")"
+check "starts over the containers of an earlier launcher" test "${status}" = "0"
+check "says that they get new names" grep -q "get new names (TypeType-Web, TypeType-Server and so on)" "${dir}/out.log"
+printf '%s\n' 'TypeType-Web|typetype-aio|typetype' 'TypeType-Database|typetype-aio|postgres' \
+  'typetype-aio-typetype-init-run-0123456789ab|typetype-aio|typetype-init' >"${dir}/fake/containers"
+status="$(launch "${dir}")"
+check "starts over its own containers" test "${status}" = "0"
+check_not "says nothing once they carry the new names" grep -q "get new names" "${dir}/out.log"
+
+dir="$(new_case nametaken)"
+printf '%s\n' 'TypeType-Cache||' >"${dir}/fake/containers"
+status="$(launch "${dir}")"
+check "refuses to start when a name belongs to another container" test "${status}" = "1"
+check "says which name and what to do" grep -q "A container named TypeType-Cache already exists.*CONTAINER_PREFIX" "${dir}/out.log"
+check_not "starts nothing then" grep -qE " up -d| run --rm" "${dir}/fake/calls.log"
+printf '%s\n' 'TypeType-Web|other-stack|typetype' >"${dir}/fake/containers"
+status="$(launch "${dir}")"
+check "refuses a name held by another Compose project" test "${status}" = "1"
+status="$(launch "${dir}" CONTAINER_PREFIX=Video)"
+check "starts with another prefix" test "${status}" = "0"
+check "names the containers after that prefix" launcher_check "${dir}" "
+got = {s.get('container_name') for n, s in services.items() if n != 'typetype-init'}
+assert got == {'Video-Web', 'Video-Server', 'Video-Token', 'Video-Downloader', 'Video-Twitch', 'Video-Recs',
+  'Video-Database', 'Video-Cache', 'Video-Storage'}, got
+"
+printf '%s\n' 'TypeType-Twitch||' 'TypeType-Recs||' 'TypeType-Database||' >"${dir}/fake/containers"
+status="$(launch "${dir}" TWITCH_ENABLED=false RECOMMENDER_ENABLED=false "${external[@]}")"
+check "ignores the names of the services that are off" test "${status}" = "0"
+status="$(launch "${dir}" CONTAINER_PREFIX="my videos")"
+check "refuses a prefix Docker would not accept" test "${status}" = "1"
+check "explains what a prefix may hold" grep -q "CONTAINER_PREFIX may hold" "${dir}/out.log"
+status="$(launch "${dir}" CONTAINER_PREFIX=-tt)"
+check "refuses a prefix that starts with a dash" test "${status}" = "1"
 
 # ---------------------------------------------------------------------------
 CASE="the Unraid template"

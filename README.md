@@ -18,7 +18,21 @@ TypeType AIO is a small launcher. You install one container, and it does what th
 4. it prepares the storage used for downloads;
 5. when you update the launcher, it saves the database, then updates TypeType.
 
-The TypeType containers show up next to the launcher in the Docker tab, named `typetype-aio-...`. Leave them alone: the launcher manages them.
+The TypeType containers show up next to the launcher in the Docker tab, each with a name that says what it is. Leave them alone: the launcher manages them.
+
+| Container | What it is | Name in the `tt` commands |
+| --- | --- | --- |
+| `TypeType-Web` | The web interface, with the WebUI link | `typetype` |
+| `TypeType-Server` | The TypeType server | `typetype-server` |
+| `TypeType-Token` | Token service and YouTube sign-in | `typetype-token` |
+| `TypeType-Downloader` | Downloads | `typetype-downloader` |
+| `TypeType-Twitch` | Twitch, when it is on | `typetype-live` |
+| `TypeType-Recs` | Recommendations, when they are on | `typetype-recommender` |
+| `TypeType-Database` | The bundled PostgreSQL | `postgres` |
+| `TypeType-Cache` | The cache, Redis or Dragonfly | `dragonfly` |
+| `TypeType-Storage` | Storage of the downloads (Garage) | `garage` |
+
+A container named `typetype-aio-typetype-init-run-...` also appears for a few seconds at each start: it is the official init job, and it removes itself.
 
 ### What it needs: the Docker socket
 
@@ -109,6 +123,7 @@ To move a folder later: stop the launcher, move the files, change the path in th
 | `STOP_TIMEOUT` | `10` | Seconds a TypeType container gets to stop before Docker ends it by force |
 | `DATABASE_STOP_TIMEOUT` | `30` | The same for the bundled PostgreSQL, which gets more time to close its files |
 | `AUTO_DETECT_ORIGINS` | `true` | Finds the addresses of the server by itself. See below |
+| `CONTAINER_PREFIX` | `TypeType` | First part of the container names. Change it only if a name such as `TypeType-Web` is already used on the server |
 
 An empty setting keeps the value TypeType ships with. The [TypeType configuration page](https://typetype-video.github.io/Docs-TypeType/self-hosting/configuration) explains each of them.
 
@@ -128,7 +143,7 @@ Browsers refuse secure cookies over plain HTTP. With `AUTH_ALLOW_INSECURE_COOKIE
 
 ### Cache: Redis or Dragonfly
 
-TypeType supports both. The official install uses Dragonfly on PCs and Redis on ARM computers. The launcher uses Redis by default, which is lighter, and gives it the same memory cap as Dragonfly: when the cache is full, it forgets its oldest entries. The container keeps the name `typetype-aio-dragonfly-1` in both cases, because that is the name the other containers reach it by.
+TypeType supports both. The official install uses Dragonfly on PCs and Redis on ARM computers. The launcher uses Redis by default, which is lighter, and gives it the same memory cap as Dragonfly: when the cache is full, it forgets its oldest entries. The container is named `TypeType-Cache` in both cases.
 
 Switching between the two only empties the cache.
 
@@ -254,7 +269,7 @@ Then remove the TypeType-AIO container. The data stays in the folders you chose 
 - **A TypeType container is still running a few seconds after the launcher stopped.** That is expected. The launcher asks them all to stop at once, and Docker finishes the job even if the launcher is gone first. The token service does not stop by itself and is ended after `STOP_TIMEOUT` seconds, as in the official install. A launcher started in the meantime waits for the stop to end before it starts anything.
 - **A container "was stopped by force (code 137)".** Either a stop was still in progress, and the launcher starts it again by itself, or the server ran out of memory.
 - **"Cannot reach PostgreSQL" with an external database.** From a container, the address has to be the IP of the server and the port PostgreSQL is published on. `localhost`, or the name of another container, does not work.
-- **No WebUI link on the launcher icon.** The launcher has no web page of its own. The link is on the `typetype-aio-typetype-1` container, or type the address.
+- **No WebUI link on the launcher icon.** The launcher has no web page of its own. The link is on the `TypeType-Web` container, or type the address.
 
 ## What the launcher changes
 
@@ -263,7 +278,7 @@ The official Compose files and scripts are bundled untouched. The launcher adds 
 - stores the data in the folders you chose instead of Docker volumes, so that it survives a new Docker image file and is included in your backups;
 - does not publish the diagnostic ports of Server, Token and Garage on the server, so that they cannot collide with other containers. Only the web port is published;
 - gives the official init script to the init job as its command, because the launcher cannot share a file with it;
-- adds the TypeType icon and the WebUI link to the containers in the Unraid Docker tab;
+- gives the containers short names, the TypeType icon and the WebUI link in the Unraid Docker tab;
 - hands the settings the official file does not pass on to their container;
 - on Redis, gives the cache a memory cap; with an external database, leaves the bundled PostgreSQL out.
 
