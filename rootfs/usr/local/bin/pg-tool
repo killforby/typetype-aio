@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs psql, pg_dump or pg_isready of the PostgreSQL image, under the name
+# this script is called by. The official init script and the backups use them.
+tool="$(basename "$0")"
+if [ "${tool}" = "pg-tool" ]; then
+  tool="$1"
+  shift
+fi
+# shellcheck disable=SC2016
+exec chroot /srv/postgres /bin/sh -c 'PATH="$(echo /usr/lib/postgresql/*/bin):${PATH}"; export PATH; exec "$@"' sh "${tool}" "$@"

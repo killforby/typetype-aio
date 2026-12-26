@@ -6,7 +6,7 @@
 #   tools/changelog.sh notes [VERSION]  the text of one version (default: current)
 #   tools/changelog.sh check            fails when the file is not well formed
 #
-# Used by the GitHub workflow and by tests/run.sh.
+# Used by the GitHub workflow and by tools/build.sh.
 set -euo pipefail
 
 FILE="${CHANGELOG_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/CHANGELOG.md}"

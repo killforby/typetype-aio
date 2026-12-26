@@ -6,7 +6,7 @@ Ce document décrit quoi faire quand il y a une mise à jour à publier, et comm
 
 ## 1. Deux sortes de mises à jour
 
-| | Nouvelle version de TypeType | Changement du lanceur |
+| | Nouvelle version de TypeType | Changement de ce dépôt |
 |---|---|---|
 | Exemple | TypeType passe de 1.24.1 à 1.25.0 | Un correctif, un nouveau réglage dans le modèle |
 | Qui s'en occupe | GitHub, tout seul | Toi, avec la procédure ci-dessous |
@@ -15,13 +15,15 @@ Ce document décrit quoi faire quand il y a une mise à jour à publier, et comm
 
 ### Nouvelle version de TypeType : rien à faire
 
-Chaque jour vers 5 h 17 UTC, GitHub regarde si TypeType a sorti une version. Si oui, il teste le lanceur avec cette version, construit l'image, la publie (`:1.25.0` et `:latest`) et crée la release « TypeType 1.25.0 ».
+Chaque jour vers 5 h 17 UTC, GitHub regarde si TypeType a sorti une version. Si oui, il construit l'image avec cette version, la démarre pour de vrai (avec Redis puis Dragonfly, arrêt, second démarrage), la publie (`:1.25.0` et `:latest`) et crée la release « TypeType 1.25.0 ».
 
-Si la construction est rouge, rien n'est publié et les utilisateurs restent sur la version précédente. Cela veut dire que TypeType a changé quelque chose que le lanceur ne sait pas encore gérer : il faut corriger le lanceur avec la procédure ci-dessous.
+Si la construction est rouge, rien n'est publié et les utilisateurs restent sur la version précédente. Cela veut dire que TypeType a changé quelque chose que l'image ne suit pas toute seule (un nouveau service, un nouveau volume, une autre génération de PostgreSQL) ou que l'image ne démarre plus : il faut corriger avec la procédure ci-dessous.
+
+**PostgreSQL.** Les fichiers d'une base PostgreSQL 17 ne se lisent pas avec PostgreSQL 18. Le jour où TypeType change de génération, la construction s'arrête exprès (`EXPECTED_PG_MAJOR` dans `tools/build.sh`). Ne change pas ce numéro sans avoir prévu la conversion des données des utilisateurs.
 
 Pour lancer la construction à la main : onglet **Actions**, **Build image**, **Run workflow**.
 
-### Changement du lanceur : cinq étapes
+### Changement de ce dépôt : cinq étapes
 
 1. Choisir le numéro de version (partie 2)
 2. Écrire l'entrée du changelog (partie 3)
@@ -85,15 +87,17 @@ La commande affiche le numéro lu puis le texte qui ira dans la release. En cas 
 
 ## 4. Tester sur le serveur avant d'envoyer
 
-Construis l'image depuis l'archive, sans rien publier :
+Construis l'image depuis l'archive, sans rien publier, puis lance le contrôle de démarrage :
 
 ```bash
 F=$(find /mnt/disk2 -maxdepth 3 -name 'typetype-aio.tar.gz' | head -n 1); echo "$F"
 rm -rf /tmp/typetype-aio && cd /tmp && tar xzf "$F" && cd typetype-aio
-docker build -t typetype-aio:test .
+bash tools/build.sh && bash tests/smoke.sh typetype-aio:test
 ```
 
-Dans Unraid, ouvre le conteneur **TypeType-AIO**, **Edit**, remplace le champ **Repository** par `typetype-aio:test`, puis **Apply**. Regarde le journal et teste TypeType.
+Le contrôle doit finir par `All good`. Il ne touche pas à ton conteneur TypeType-AIO.
+
+Pour essayer avec tes données : dans Unraid, ouvre le conteneur **TypeType-AIO**, **Edit**, remplace le champ **Repository** par `typetype-aio:test`, puis **Apply**. Regarde le journal et teste TypeType. Un simple redémarrage ne suffit pas : il garde l'ancienne image.
 
 Une fois la mise à jour publiée, remets `ghcr.io/killforby/typetype-aio:latest` dans **Repository**.
 
@@ -124,7 +128,7 @@ tools/changelog.sh check && tools/changelog.sh version
 git add -A && git status --short
 git config user.name "killforby"
 git config user.email "killforby@users.noreply.github.com"
-git commit -m "Launcher 1.0.1"
+git commit -m "Version 2.0.1"
 ```
 
 `git status --short` liste les fichiers modifiés : vérifie que c'est bien ce que tu attends. Puis, seule :
@@ -142,11 +146,11 @@ Un fichier peut aussi se modifier directement sur github.com : ouvre-le, clique 
 
 ## 6. Ce qui se passe après l'envoi, et quoi vérifier
 
-GitHub lance la construction si l'envoi touche `Dockerfile`, `rootfs/`, `tests/`, `tools/`, `CHANGELOG.md` ou le fichier de construction. Un envoi qui ne touche que le README ne construit rien, c'est normal.
+GitHub lance la construction si l'envoi touche `Dockerfile`, `rootfs/`, `tests/`, `tools/`, `CHANGELOG.md` ou le fichier de construction. Elle dure plus longtemps qu'avant, car l'image contient tout TypeType. Un envoi qui ne touche que le README ne construit rien, c'est normal.
 
-1. **Actions** : la construction doit finir avec une coche verte. Elle teste d'abord le lanceur et le changelog, et ne publie rien si un test échoue.
+1. **Actions** : la construction doit finir avec une coche verte. Elle vérifie le changelog, construit l'image, la démarre pour de vrai, et ne publie rien si une étape échoue.
 2. **Releases** : une release « Launcher 1.0.1 » apparaît, avec le texte du changelog.
-3. **Sur le serveur** : Unraid propose la mise à jour du conteneur. Après l'avoir appliquée, la première ligne du journal affiche `launcher 1.0.1`. La commande `docker exec TypeType-AIO tt version` le confirme.
+3. **Sur le serveur** : Unraid propose la mise à jour du conteneur. Après l'avoir appliquée, la première ligne du journal affiche `TypeType AIO 2.0.1`. La commande `docker exec TypeType-AIO tt version` le confirme.
 
 La release d'une version n'est créée qu'une fois. Si tu envoies un changement sans augmenter le numéro, l'image est reconstruite mais aucune release n'apparaît : augmente toujours le numéro.
 
@@ -154,7 +158,9 @@ La release d'une version n'est créée qu'une fois. Si tu envoies un changement 
 
 | Ce que tu vois | Ce que ça veut dire | Quoi faire |
 |---|---|---|
-| Rouge à l'étape « Test the launcher », lignes `FAIL` | Un test du lanceur ou du changelog échoue | Lis les lignes `FAIL`, corrige, renvoie |
+| Rouge à l'étape « Build the image », ligne `[build] ERROR` | TypeType a changé un service, un volume ou la génération de PostgreSQL, ou une image officielle manque | Lis la ligne `[build] ERROR` : elle dit ce qui a changé |
+| Rouge à l'étape « Start the image », ligne `[smoke] FAILED` | L'image ne démarre pas, ou un service s'arrête | Le journal du conteneur est affiché juste en dessous : cherche la première erreur |
+| Rouge à l'étape « Free disk space » ou `no space left on device` | La machine de GitHub n'a plus assez de place pour l'image | Relance la construction ; si ça revient, il faut alléger l'étape de nettoyage |
 | `changelog: ... is not a version heading` | Un titre `## ` n'a pas la bonne forme | Reprends la forme `## [1.0.1] - 2027-01-15` |
 | `changelog: ... the newest version goes first` | La nouvelle entrée n'est pas en haut, ou le numéro existe déjà | Place-la au-dessus et augmente le numéro |
 | `changelog: ... lists no change` | L'entrée n'a aucune ligne commençant par `- ` | Ajoute les changements |

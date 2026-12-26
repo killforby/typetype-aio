@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TypeType AIO - launcher and helper commands.
+# TypeType AIO - starts and watches every TypeType service in this container.
 # Unofficial project, not affiliated with TypeType.
 set -Eeuo pipefail
 
@@ -12,14 +12,13 @@ usage() {
   cat <<'EOF'
 TypeType AIO commands (run them with: docker exec -it TypeType-AIO tt COMMAND)
 
-  status              State of every container of the stack
-  logs [SERVICE]      Last lines of the logs (add -f to follow)
-  restart [SERVICE]   Restart the stack, or one service
-  update              Download the images again and recreate what changed
-  backup              Save the database to the backups folder of appdata
-  down                Stop and remove the stack containers (the data is kept)
-  compose ARGS...     Run any "docker compose" command against the stack
-  version             Versions of the launcher and of TypeType
+  status              State of every service
+  restart [SERVICE]   Restart one service, or all of them except the database
+  backup              Save the database to the backups folder
+  version             Versions of this image and of TypeType
+
+The log of every service is the log of the container, each line starting with
+the name of its service.
 EOF
 }
 
@@ -39,126 +38,50 @@ pause() {
   wait $! || true
 }
 
-shutdown_stack() {
-  case "${STACK_ON_EXIT:-stop}" in
-    keep)
-      log "STACK_ON_EXIT=keep: the TypeType containers stay up."
-      ;;
-    down)
-      log "Stopping and removing the TypeType containers (the data is kept)..."
-      stop_stack_containers
-      compose down --remove-orphans >/dev/null 2>&1 || true
-      ;;
-    *)
-      log "Stopping the TypeType containers..."
-      stop_stack_containers
-      ;;
-  esac
-}
-
-# See stop_stack_containers: gives a stop that is still going on the time to end.
-wait_for_previous_stop() {
-  local deadline
-  [[ -f "${STOP_MARKER}" ]] || return 0
-  deadline="$(cat "${STOP_MARKER}" 2>/dev/null || true)"
-  if [[ "${deadline}" =~ ^[0-9]+$ ]] && (($(date +%s) < deadline)) && [[ -n "$(stack_container_ids)" ]]; then
-    log "The previous stop is still finishing: waiting for the containers to be down..."
-    while (($(date +%s) < deadline)) && [[ -n "$(stack_container_ids)" ]]; do
-      pause 1
-    done
-  fi
-  rm -f "${STOP_MARKER}"
-}
-
-# Starts everything and waits until it is healthy. A start that fails at once
-# is tried a second time: a container that stopped in the meantime is simply
-# started again. A start that fails after a long wait is a real problem.
-start_services() {
-  local timeout="$1" began
-  began="$(date +%s)"
-  run_step compose up -d --remove-orphans --wait --wait-timeout "${timeout}" && return 0
-  (($(date +%s) - began < 120)) || return 1
-  warn "Some services did not start. Trying once more..."
-  pause "${UP_RETRY_DELAY:-5}"
-  run_step compose up -d --remove-orphans --wait --wait-timeout "${timeout}"
-}
-
 on_term() {
   trap '' TERM INT
-  log "Stop requested."
+  log "Stop requested: stopping the services..."
   [[ -z "${STEP_PID}" ]] || kill "${STEP_PID}" 2>/dev/null || true
-  if [[ ${#COMPOSE_CMD[@]} -gt 0 ]]; then
-    shutdown_stack
-  fi
+  stop_all
   log "Bye."
   exit 0
 }
 
-snapshot_state() {
-  compose ps -a --format '{{.Service}}={{.State}}{{if .Health}}/{{.Health}}{{end}}' 2>/dev/null | sort | tr '\n' ' ' || true
+start_and_wait() {
+  local name="$1" timeout="${2:-120}"
+  supervise "${name}"
+  run_step wait_service "${name}" "${timeout}"
 }
 
-# Reports a change of state of any container, without copying their logs.
-watch_stack() {
-  local previous current
-  previous="$(snapshot_state)"
-  while true; do
-    pause "${WATCH_INTERVAL:-60}"
-    current="$(snapshot_state)"
-    if [[ "${current}" != "${previous}" ]]; then
-      log "State of the stack: ${current:-no container}"
-      previous="${current}"
-    fi
-  done
-}
-
-follow_logs() {
-  while true; do
-    compose logs -f --no-color --tail 0 &
-    STEP_PID=$!
-    wait "${STEP_PID}" || true
-    STEP_PID=""
-    pause 15
-  done
-}
-
-verify_components() {
-  local endpoint failed=0 endpoints=("" "/web" "/server" "/token" "/downloader")
-  [[ ${TWITCH_ON} -eq 1 ]] && endpoints+=("/live")
-  for endpoint in "${endpoints[@]}"; do
-    if ! compose exec -T typetype wget -q -T 10 -O /dev/null "http://127.0.0.1/api/version${endpoint}" 2>/dev/null; then
-      warn "The component behind /api/version${endpoint} does not answer yet."
-      failed=1
-    fi
-  done
-  return ${failed}
+print_access() {
+  log "TypeType ${STACK_VERSION} is running."
+  log "  Open http://THE-ADDRESS-OF-THIS-SERVER:THE-WEB-PORT (8082 unless you changed it)."
+  log "  The first account you create becomes the administrator."
+  if [[ ${SAME_ORIGIN_OK} -eq 1 ]]; then
+    log "  Sign-in works from any address this server is opened at. Behind a reverse proxy, list its address in TYPETYPE_URL."
+  else
+    warn "  This TypeType version changed its web configuration: sign-in only works from the addresses listed in TYPETYPE_URL (${ORIGINS})."
+  fi
 }
 
 cmd_launch() {
-  local fresh=0 previous_version="" wait_timeout=180
+  local fresh=0 previous_version="" failed=()
 
   trap on_term TERM INT
 
-  log "TypeType AIO (launcher ${TYPETYPE_AIO_VERSION:-dev}, bundled TypeType $(bundled_version))"
-  log "Unofficial launcher: it installs and updates the official TypeType containers."
+  log "TypeType AIO ${TYPETYPE_AIO_VERSION:-dev}, with TypeType $(bundled_version)"
+  log "Unofficial image: every TypeType service runs in this one container, from the official images."
 
-  require_docker
   load_settings
-  resolve_host_dirs
-  log "Folders on the server:"
-  log "  configuration and keys: ${HOST_CONFIG_DIR}"
+  prepare_dirs
   if [[ "${DB_MODE}" == "external" ]]; then
-    log "  database: your PostgreSQL at ${DB_HOST}:${DB_PORT}, database ${DB_NAME}"
+    log "Database: your PostgreSQL at ${DB_HOST}:${DB_PORT}, database ${DB_NAME}"
   else
-    log "  database: ${HOST_DIR[database]}"
+    log "Database: bundled PostgreSQL $(pg_major)"
+    check_bundled_database
   fi
-  log "  backups: ${HOST_DIR[backups]}"
-  log "  downloads: ${HOST_DIR[downloads]}"
-  [[ ${RECOMMENDER_ON} -eq 0 ]] || log "  recommendation model: ${HOST_DIR[models]}"
   if [[ ${REDIS_ON} -eq 1 ]]; then log "Cache: Redis"; else log "Cache: Dragonfly"; fi
 
-  prepare_dirs
-  wait_for_previous_stop
   sync_stack_files
   previous_version="$(get_env_var "${ENV_FILE}" "TYPETYPE_VERSION")"
   if ensure_env_file; then
@@ -166,90 +89,104 @@ cmd_launch() {
     log "First start: created the configuration."
   fi
   ensure_secrets
-
-  probe_host "${WEB_PORT}"
-  build_origins "${WEB_PORT}"
+  build_origins
   apply_settings
-  write_aio_compose
-  build_compose_cmd
-
-  compose config -q || die "The stack definition is not valid. If you use docker-compose.override.yml, check it first."
-  check_container_names
-  announce_renames
-  reconcile_volumes
-
-  if [[ "${HOST_PORT_STATE}" == "busy" && -z "$(docker ps -q \
-    --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
-    --filter "label=com.docker.compose.service=typetype" 2>/dev/null)" ]]; then
-    warn "Port ${WEB_PORT} already seems to be in use on this server. If the start fails, pick another TYPETYPE_WEB_PORT."
-  fi
-
-  log "Downloading the TypeType ${STACK_VERSION} images (the first time takes a few minutes)..."
-  run_step pull_images || true
+  render_stack
+  prepare_roots
+  prepare_models_dir
+  patch_web_template
 
   if [[ "${DB_MODE}" == "external" ]]; then
-    remove_bundled_database_container
     log "Checking your PostgreSQL server..."
     run_step check_external_database || exit 1
+  else
+    run_step init_bundled_database || exit 1
+    log "Starting the database..."
+    start_and_wait postgres 300 || die "PostgreSQL did not start. See the lines that start with [postgres] above."
+    run_step create_main_database || die "Could not create the main database."
+    : >"${OWNER_MARKER}"
   fi
 
   if [[ ${fresh} -eq 0 && -n "${previous_version}" && "${previous_version}" != "${STACK_VERSION}" ]]; then
     log "TypeType goes from ${previous_version} to ${STACK_VERSION}."
-    if is_true "${BACKUP_BEFORE_UPDATE:-true}" &&
-      [[ "${DB_MODE}" == "external" || -e "${LOCAL_DIR[database]}/PG_VERSION" ]]; then
+    if is_true "${BACKUP_BEFORE_UPDATE:-true}"; then
       run_step backup_database "before-${STACK_VERSION}" || warn "Could not save the database before the update. Going on."
     fi
   fi
 
   log "Preparing the secrets and the databases..."
   if ! run_step run_init; then
-    show_diagnostics
     if [[ "${DB_MODE}" == "external" ]]; then
       die "The preparation step failed. See the lines above: with your own PostgreSQL, the usual cause is a user that may not create a database or the vector extension."
     fi
     die "The preparation step failed. See the lines above."
   fi
+  run_step refresh_collations || true
+  copy_secrets
 
-  if [[ ${RECOMMENDER_ON} -eq 1 ]]; then
-    wait_timeout=900
-    log "Starting the services. With recommendations, the first start downloads a language model and can take several minutes..."
-  else
-    log "Starting the services..."
+  log "Starting the cache and the storage..."
+  start_and_wait dragonfly 60 || failed+=(cache)
+  start_and_wait garage 60 || failed+=(storage)
+  run_step bootstrap_garage || warn "Could not prepare the storage of downloads. Watching works, downloading may not."
+
+  log "Starting the TypeType services..."
+  start_and_wait typetype-token 180 || failed+=(token)
+  start_and_wait typetype-downloader 120 || failed+=(downloader)
+  if [[ ${TWITCH_ON} -eq 1 ]]; then
+    start_and_wait typetype-live 60 || failed+=(twitch)
   fi
-  if start_services "${wait_timeout}"; then
-    log "Preparing the storage of downloads..."
-    run_step bootstrap_garage || warn "Could not prepare the storage of downloads. Watching works, downloading may not."
-    run_step verify_components || true
+  # The recommender is not waited for: on its first start it downloads its
+  # language model, and TypeType works without it in the meantime.
+  if [[ ${RECOMMENDER_ON} -eq 1 ]]; then
+    supervise typetype-recommender
+    log "Recommendations: the first start downloads a language model (550 MB) and can take several minutes."
+  fi
+  start_and_wait typetype-server 180 || failed+=(server)
+  start_and_wait typetype 60 || failed+=(web)
+
+  if [[ ${#failed[@]} -eq 0 ]] && run_step web_answers /api/health; then
     print_access
   else
-    warn "Some services did not become healthy in time."
-    show_diagnostics
-    run_step bootstrap_garage || warn "Could not prepare the storage of downloads."
-    warn "The launcher stays up so that you can read the logs: docker exec -it TypeType-AIO tt logs"
-    print_access "Once every service is up, TypeType ${STACK_VERSION} will be here:"
+    warn "TypeType is not fully up yet (${failed[*]:-the server does not answer}). The services keep being restarted: read the lines of the one that fails."
   fi
 
-  if is_true "${FOLLOW_LOGS:-false}"; then
-    follow_logs
+  while true; do
+    pause "${WATCH_INTERVAL:-3600}"
+  done
+}
+
+cmd_status() {
+  local name pid state
+  load_runtime_state
+  printf '%-22s %-8s %s\n' SERVICE PROCESS PORT
+  while IFS= read -r name; do
+    if pid="$(service_pid "${name}")"; then state="${pid}"; else state="stopped"; fi
+    if port_open "${SVC_PORT[${name}]}"; then
+      printf '%-22s %-8s %s\n' "${name}" "${state}" "${SVC_PORT[${name}]} answers"
+    else
+      printf '%-22s %-8s %s\n' "${name}" "${state}" "${SVC_PORT[${name}]} does not answer"
+    fi
+  done < <(active_services)
+}
+
+cmd_restart() {
+  local name names=()
+  load_runtime_state
+  if [[ $# -gt 0 ]]; then
+    names=("$@")
   else
-    watch_stack
+    mapfile -t names < <(active_services | grep -v '^postgres$')
   fi
-}
-
-cmd_health() {
-  load_runtime_state
-  local id status
-  id="$(web_container)"
-  [[ -n "${id}" ]] || exit 1
-  status="$(docker inspect --type container "${id}" --format '{{.State.Health.Status}}' 2>/dev/null || true)"
-  [[ "${status}" == "healthy" ]]
-}
-
-cmd_update() {
-  load_runtime_state
-  pull_images
-  compose up -d --remove-orphans --wait --wait-timeout 900
-  compose ps
+  for name in "${names[@]}"; do
+    [[ -n "${SVC_MODE[${name}]:-}" ]] || die "Unknown service '${name}'. Run 'tt status' for the names."
+    if [[ -n "$(service_pid "${name}")" ]]; then
+      : >"${RUN_DIR}/${name}.restart"
+      stop_service "${name}"
+      echo "${name}: restart requested."
+    else
+      echo "${name}: not running."
+    fi
+  done
 }
 
 main() {
@@ -257,42 +194,20 @@ main() {
   [[ $# -eq 0 ]] || shift
   case "${command}" in
     launch) cmd_launch ;;
-    health) cmd_health ;;
-    status)
-      load_runtime_state
-      compose ps -a
+    health)
+      trim_null_files
+      web_answers /api/health
       ;;
-    logs)
-      load_runtime_state
-      if [[ $# -eq 0 ]]; then
-        compose logs --no-color --tail 100
-      else
-        compose logs --no-color --tail 200 "$@"
-      fi
-      ;;
-    restart)
-      load_runtime_state
-      compose restart "$@"
-      ;;
-    update) cmd_update ;;
+    status) cmd_status ;;
+    restart) cmd_restart "$@" ;;
     backup)
       load_runtime_state
       backup_database manual || die "The backup failed."
       ;;
-    down)
-      load_runtime_state
-      compose down --remove-orphans
-      log "The containers are removed. The data is still in the appdata folder."
-      ;;
-    compose)
-      load_runtime_state
-      compose "$@"
-      ;;
     version)
-      echo "Launcher version:  ${TYPETYPE_AIO_VERSION:-dev}"
-      echo "Launcher revision: ${TYPETYPE_AIO_REVISION:-dev}"
+      echo "Image version:     ${TYPETYPE_AIO_VERSION:-dev}"
+      echo "Image revision:    ${TYPETYPE_AIO_REVISION:-dev}"
       echo "Bundled TypeType:  $(bundled_version)"
-      [[ ! -f "${ENV_FILE}" ]] || echo "Running TypeType:  $(get_env_var "${ENV_FILE}" "TYPETYPE_VERSION")"
       ;;
     help | -h | --help) usage ;;
     *)

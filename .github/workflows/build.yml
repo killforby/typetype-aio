@@ -1,7 +1,7 @@
 name: Build image
 
-# Builds the launcher image for one TypeType version and publishes it to the
-# GitHub container registry.
+# Builds the single-container image for one TypeType version, starts it to
+# check that it works, and publishes it to the GitHub container registry.
 #  - every day: packages the latest TypeType release, if it is not published yet;
 #  - on a change of the launcher itself: rebuilds the latest release;
 #  - by hand: any version (Actions tab, "Build image", "Run workflow").
@@ -51,7 +51,7 @@ jobs:
 
       # A file added through the GitHub website loses its executable bit.
       - name: Make the scripts executable
-        run: chmod +x tests/run.sh tests/fake-bin/docker tools/changelog.sh rootfs/usr/local/bin/tt
+        run: chmod +x tests/smoke.sh tools/build.sh tools/changelog.sh rootfs/usr/local/bin/tt rootfs/usr/local/bin/pg-tool
 
       - name: Choose the version
         id: plan
@@ -84,6 +84,7 @@ jobs:
             is_latest=true
             tags="${tags},${image}:latest"
           fi
+          tools/changelog.sh check
           launcher="$(tools/changelog.sh version)"
           launcher_published=false
           if gh release view "launcher-${launcher}" >/dev/null 2>&1; then launcher_published=true; fi
@@ -100,19 +101,27 @@ jobs:
           echo "TypeType ${version} (latest: ${latest}), already published: ${published}, build: ${build}"
           echo "Launcher ${launcher}, already published: ${launcher_published}"
 
-      - name: Fetch the TypeType files of that version
+      # The image holds every official TypeType image: the tools that come
+      # with the runner and are not needed here make room for it.
+      - name: Free disk space
         if: steps.plan.outputs.build == 'true'
         run: |
-          git clone --depth 1 --branch "v${{ steps.plan.outputs.version }}" \
-            https://github.com/TypeType-Video/TypeType.git "${RUNNER_TEMP}/typetype"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
 
-      # Stops the build when a TypeType change no longer fits the launcher.
-      - name: Test the launcher against that version
+      # Stops when TypeType changed something the image would not follow by
+      # itself (a new service, a new volume, another PostgreSQL generation),
+      # or when one of the official images of that version is missing.
+      - name: Build the image
         if: steps.plan.outputs.build == 'true'
-        run: tests/run.sh "${RUNNER_TEMP}/typetype"
+        run: tools/build.sh -t typetype-aio:candidate "${{ steps.plan.outputs.version }}"
 
-      - uses: docker/setup-buildx-action@v4
+      # Starts the image for real, with each cache, stops it and starts it
+      # again on its data. Nothing is published when this fails.
+      - name: Start the image and check that TypeType answers
         if: steps.plan.outputs.build == 'true'
+        run: tests/smoke.sh typetype-aio:candidate
 
       - uses: docker/login-action@v4
         if: steps.plan.outputs.build == 'true'
@@ -121,17 +130,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - uses: docker/build-push-action@v7
+      - name: Publish the image
         if: steps.plan.outputs.build == 'true'
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.plan.outputs.tags }}
-          build-args: |
-            TYPETYPE_VERSION=${{ steps.plan.outputs.version }}
-            AIO_VERSION=${{ steps.plan.outputs.launcher }}
-            AIO_REVISION=${{ github.sha }}
+        env:
+          TAGS: ${{ steps.plan.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a tags <<<"${TAGS}"
+          for tag in "${tags[@]}"; do
+            docker tag typetype-aio:candidate "${tag}"
+            docker push "${tag}"
+          done
 
       - name: Publish the TypeType release
         if: steps.plan.outputs.build == 'true' && steps.plan.outputs.published == 'false'
@@ -145,7 +154,7 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC2016
           {
-            printf 'Launcher image for TypeType %s: `%s:%s`, built with launcher %s.\n\n' \
+            printf 'Single-container image for TypeType %s: `%s:%s`, built with launcher %s.\n\n' \
               "${VERSION}" "${IMAGE}" "${VERSION}" "${LAUNCHER}"
             printf 'What changed in TypeType: https://github.com/TypeType-Video/TypeType/releases/tag/v%s\n' "${VERSION}"
           } > "${RUNNER_TEMP}/typetype-notes.md"

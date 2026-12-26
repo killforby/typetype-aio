@@ -1,48 +1,32 @@
 # TypeType AIO
 
-One container that installs, starts and updates [TypeType](https://github.com/TypeType-Video/TypeType) for you, made for Unraid.
+[TypeType](https://github.com/TypeType-Video/TypeType) in one container, made for Unraid.
 
-> **Unofficial.** This project is not made by the TypeType team and is not affiliated with it. TypeType itself runs from its official, untouched images. For problems with the launcher, open an issue here. For problems with TypeType, see the [TypeType documentation](https://typetype-video.github.io/Docs-TypeType/).
+> **Unofficial.** This project is not made by the TypeType team and is not affiliated with it. For problems with this image, open an issue here. For problems with TypeType, see the [TypeType documentation](https://typetype-video.github.io/Docs-TypeType/).
 
 TypeType lets you watch YouTube, Twitch, NicoNico and BiliBili from your own server. Accounts, history, playlists and subscriptions stay on it.
 
 ## How it works
 
-TypeType is not one container but a stack: web app, server, token service, downloader, PostgreSQL, cache and object storage, plus two optional services (Twitch and recommendations). The official way to install it is a script that needs Docker Compose, which Unraid does not have out of the box.
+TypeType is not one program but nine: web app, server, token service, downloader, PostgreSQL, cache and object storage, plus two optional services (Twitch and recommendations). The official install runs each of them in its own container.
 
-TypeType AIO is a small launcher. You install one container, and it does what the official installer does:
+TypeType AIO puts them all in one. Nothing is rebuilt: the image is the official TypeType images, copied whole, with a small supervisor that does what the official installer does:
 
 1. it writes the configuration and generates every secret;
-2. it downloads the official images of the TypeType version it was built for;
-3. it runs the official init job and starts the services in the right order;
-4. it prepares the storage used for downloads;
-5. when you update the launcher, it saves the database, then updates TypeType.
+2. it starts the database, runs the official init script, then starts the other services in the right order;
+3. it prepares the storage used for downloads;
+4. it starts again a service that stops by itself;
+5. when the image brings another TypeType version, it saves the database first.
 
-The TypeType containers show up next to the launcher in the Docker tab, each with a name that says what it is. Leave them alone: the launcher manages them.
+You see one container in the Docker tab, one log, one web port. The container does not use the Docker socket and needs no special permission.
 
-| Container | What it is | Name in the `tt` commands |
-| --- | --- | --- |
-| `TypeType-Web` | The web interface, with the WebUI link | `typetype` |
-| `TypeType-Server` | The TypeType server | `typetype-server` |
-| `TypeType-Token` | Token service and YouTube sign-in | `typetype-token` |
-| `TypeType-Downloader` | Downloads | `typetype-downloader` |
-| `TypeType-Twitch` | Twitch, when it is on | `typetype-live` |
-| `TypeType-Recs` | Recommendations, when they are on | `typetype-recommender` |
-| `TypeType-Database` | The bundled PostgreSQL | `postgres` |
-| `TypeType-Cache` | The cache, Redis or Dragonfly | `dragonfly` |
-| `TypeType-Storage` | Storage of the downloads (Garage) | `garage` |
-
-A container named `typetype-aio-typetype-init-run-...` also appears for a few seconds at each start: it is the official init job, and it removes itself.
-
-### What it needs: the Docker socket
-
-To create containers, the launcher is given `/var/run/docker.sock`. **That is full control of Docker on the server, which is the same as root access.** The launcher only contains the Docker command line and the scripts in this repository, which you can read in `rootfs/`. Install it only if you are comfortable with that.
+Which program runs, with which command and settings, is read at build time from the official files of the TypeType version. A new TypeType release that changes the version of PostgreSQL extensions, Redis, Garage or Dragonfly is followed without a change here.
 
 ## Requirements
 
 - An x86-64 server. It is made for Unraid; any Linux host with Docker works.
-- About 4 GB of free RAM for the stack, plus about 1 GB when recommendations are on.
-- 20 GB of free disk space, more if people download long videos.
+- About 4 GB of free RAM, plus about 1 GB when recommendations are on.
+- 20 GB of free disk space, more if people download long videos. The image itself is several GB.
 
 ## Install on Unraid
 
@@ -57,22 +41,47 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-TypeType-AIO.xml \
 
 Then Docker tab, **Add Container**, and choose **TypeType-AIO** in the Template list.
 
-The defaults are fine for use on a home network. Click **Apply**, then open the log of the container: the first start downloads several GB of images, and with recommendations a 550 MB language model, so it can take a while. When the log says `TypeType ... is running`, open the address it prints, `http://YOUR-SERVER-IP:8082`.
+The defaults are fine for use on a home network. Click **Apply**, then open the log of the container. When it says `TypeType ... is running`, open `http://YOUR-SERVER-IP:8082`, or use the WebUI link of the container. With recommendations, a 550 MB language model is downloaded in the background on the first start.
 
 Create an account: **the first account becomes the administrator.**
-
-Turn on **Autostart** for TypeType-AIO in the Docker tab: after a reboot, TypeType starts only when the launcher does.
 
 ## Install on another Docker host
 
 ```bash
-docker run -d --name TypeType-AIO --restart unless-stopped \
-  -v /var/run/docker.sock:/var/run/docker.sock \
+docker run -d --name TypeType-AIO --restart unless-stopped --shm-size=1g \
+  -p 8082:80 \
   -v /srv/typetype-aio:/config \
+  -v /srv/typetype-aio/data/postgres:/srv/postgres/var/lib/postgresql/data \
+  -v /srv/typetype-aio/backups:/backups \
+  -v /srv/typetype-aio/downloads:/downloads \
+  -v /srv/typetype-aio/data/recommender-models:/srv/typetype-recommender/models \
   ghcr.io/killforby/typetype-aio:latest
 ```
 
-Only `/config` is needed: the other folders then live inside it. Map `/database`, `/backups`, `/downloads` or `/models` to put them elsewhere.
+`/config` and the database folder are required: the container refuses to start with the bundled database when no folder is mapped for it, because the data would be lost at the next update.
+
+## Moving from version 1
+
+Version 1 created nine containers through the Docker socket. Version 2 keeps its data in the same folders, in the same format: nothing is converted, and you can go back.
+
+1. Stop TypeType-AIO, and wait until the nine TypeType containers are stopped.
+2. Remove those nine containers. From the Unraid terminal:
+   ```bash
+   docker rm -f $(docker ps -aq --filter label=com.docker.compose.project=typetype-aio)
+   ```
+3. Remove the TypeType-AIO container (Docker tab, Remove). Do not delete its folders.
+4. Fetch the new template (the `wget` command above), then **Add Container**, template **TypeType-AIO**. Give the same folders as before, and the same web port. Your other settings are to be filled in again.
+5. Click **Apply** and read the log.
+
+A container that still has the settings of version 1 stops at once and prints these steps: it changes nothing.
+
+What is different for you:
+
+- the web port is now a port of the container (`80`) that you publish, instead of the `TYPETYPE_WEB_PORT` setting;
+- sign-in works from any address the server is opened at. `TYPETYPE_URL` is only needed behind a reverse proxy;
+- `tt logs`, `tt update`, `tt down` and `tt compose` are gone: there is one container, with one log;
+- the settings `STACK_ON_EXIT`, `CONTAINER_PREFIX`, `AUTO_DETECT_ORIGINS`, `TYPETYPE_VERSION`, `RECOMMENDER_MEMORY_LIMIT`, `LIVE_MEMORY_LIMIT` and `DATABASE_STOP_TIMEOUT` no longer exist. To cap the memory, cap the container. To run an earlier TypeType, use the image tag of that version;
+- a file `stack/docker-compose.override.yml` is no longer read.
 
 ## Settings
 
@@ -80,22 +89,22 @@ Only `/config` is needed: the other folders then live inside it. Map `/database`
 
 Each folder is yours to place. The defaults keep everything under one appdata folder.
 
-| Folder | Default on Unraid | What it holds |
+| Path in the container | Default on Unraid | What it holds |
 | --- | --- | --- |
-| `/config` | `/mnt/user/appdata/typetype-aio` | Settings, keys, the files TypeType needs to start |
-| `/database` | `.../typetype-aio/data/postgres` | The bundled PostgreSQL: accounts, history, playlists. A fast disk is best |
-| `/backups` | `.../typetype-aio/backups` | Database backups, made before each update and on request |
+| `/config` | `/mnt/user/appdata/typetype-aio` | Settings and keys |
+| `/srv/postgres/var/lib/postgresql/data` | `.../typetype-aio/data/postgres` | The bundled PostgreSQL: accounts, history, playlists. A fast disk is best |
+| `/backups` | `.../typetype-aio/backups` | Database backups, made before each TypeType update and on request |
 | `/downloads` | `.../typetype-aio/downloads` | Working files of the download feature. Temporary, but can be large |
-| `/models` | `.../typetype-aio/data/recommender-models` | Language model of the recommendations, about 550 MB |
+| `/srv/typetype-recommender/models` | `.../typetype-aio/data/recommender-models` | Language model of the recommendations, about 550 MB |
 
-To move a folder later: stop the launcher, move the files, change the path in the template and start it again. It notices and reconnects the containers to the new place.
+To move a folder later: stop the container, move the files, change the path in the template and start it again.
 
 ### Main settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `TYPETYPE_WEB_PORT` | `8082` | Port of the web interface on the server |
-| `TYPETYPE_URL` | empty | Other addresses you open TypeType at, separated by commas. See below |
+| Web port (container port `80`) | `8082` | Port of the web interface on the server |
+| `TYPETYPE_URL` | empty | Addresses of a reverse proxy, separated by commas. See below |
 | `TWITCH_ENABLED` | `true` | Twitch: lives, past broadcasts, clips, chat. About 128 MB of RAM |
 | `RECOMMENDER_ENABLED` | `true` | Recommendation service. About 1 GB of RAM, 550 MB model downloaded on first start |
 | `CACHE_ENGINE` | `redis` | `redis` or `dragonfly`. See below |
@@ -114,43 +123,28 @@ To move a folder later: stop the launcher, move the files, change the path in th
 | `YOUTUBE_EGRESS_GLUETUN_URL`, `_API_KEY`, `_SERVERS` | empty | Lets TypeType switch the server of a gluetun VPN when YouTube refuses the current one |
 | `SUBSCRIPTION_FEED_MAX_CONCURRENT_FETCHES`, `_FRESHNESS_SECONDS`, `_ACTIVE_WINDOW_SECONDS` | empty | How hard the subscription feeds ask YouTube |
 | `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_PROVIDER_NAME`, `OIDC_SCOPES`, `OIDC_DISCOVERY_URL` | empty | Sign-in through your own identity provider |
-| `RECOMMENDER_MEMORY_LIMIT` | `2g` | Memory cap of the recommendation service |
 | `RECOMMENDER_THREADS`, `RECOMMENDER_STREAM_REQUESTS_PER_MINUTE`, `RECOMMENDER_DEFAULT_ALGORITHM` | empty | Tuning of the recommendation service |
-| `LIVE_SEGMENT_CACHE`, `LIVE_MEMORY_LIMIT` | empty | Memory of the Twitch service |
-| `TYPETYPE_VERSION` | empty | Empty runs the version the launcher was built for |
-| `STACK_ON_EXIT` | `stop` | What happens to TypeType when the launcher stops: `stop`, `down` or `keep` |
+| `LIVE_SEGMENT_CACHE` | empty | Memory for the video segments of the Twitch service |
 | `BACKUP_BEFORE_UPDATE` | `true` | Saves the database before moving to another TypeType version |
-| `STOP_TIMEOUT` | `10` | Seconds a TypeType container gets to stop before Docker ends it by force |
-| `DATABASE_STOP_TIMEOUT` | `30` | The same for the bundled PostgreSQL, which gets more time to close its files |
-| `AUTO_DETECT_ORIGINS` | `true` | Finds the addresses of the server by itself. See below |
-| `CONTAINER_PREFIX` | `TypeType` | First part of the container names. Change it only if a name such as `TypeType-Web` is already used on the server |
+| `STOP_TIMEOUT` | `8` | Seconds the services get to stop before they are ended by force. Keep it below the stop delay Docker gives the container (10 seconds unless you changed it) |
 
 An empty setting keeps the value TypeType ships with. The [TypeType configuration page](https://typetype-video.github.io/Docs-TypeType/self-hosting/configuration) explains each of them.
 
-Recommendations have three switches: this setting installs the service, the administrator turns it on in TypeType, and each user turns it on for their own home page.
+Recommendations have three switches: this setting starts the service, the administrator turns it on in TypeType, and each user turns it on for their own home page.
 
 ### Addresses and sign-in
 
-TypeType only accepts sign-in from the addresses it knows. A page can load fine and still answer sign-in with an empty error when the address in your browser is not on the list.
+Sign-in works from any address and port the server is opened at: its IP address, its name, a port you chose. There is nothing to configure on a home network.
 
-On every start, the launcher looks at the server and accepts its IP addresses, its name and `name.local`, on the web port. That covers a home network with nothing to configure. The log prints the list.
+Behind a reverse proxy, list the public address in `TYPETYPE_URL`, for example `https://typetype.example.com`, and point the proxy at the web port.
 
-To look at the server, it runs a helper container for a few seconds on the network of the server. Set `AUTO_DETECT_ORIGINS` to `false` to skip that, and list your addresses in `TYPETYPE_URL` instead.
-
-Add anything else to `TYPETYPE_URL`, for example a domain behind a reverse proxy: `https://typetype.example.com`.
-
-Browsers refuse secure cookies over plain HTTP. With `AUTH_ALLOW_INSECURE_COOKIES=auto`, the launcher allows plain HTTP cookies unless every address in `TYPETYPE_URL` is HTTPS. **If TypeType is reachable from the internet, put it behind HTTPS and set this to `false`.** See [Reverse proxy and HTTPS](https://typetype-video.github.io/Docs-TypeType/self-hosting/reverse-proxy) in the TypeType documentation: point your proxy at the web port.
+Browsers refuse secure cookies over plain HTTP. With `AUTH_ALLOW_INSECURE_COOKIES=auto`, plain HTTP cookies are allowed unless every address in `TYPETYPE_URL` is HTTPS. **If TypeType is reachable from the internet, put it behind HTTPS and set this to `false`.** See [Reverse proxy and HTTPS](https://typetype-video.github.io/Docs-TypeType/self-hosting/reverse-proxy) in the TypeType documentation.
 
 ### Cache: Redis or Dragonfly
 
-TypeType supports both. The official install uses Dragonfly on PCs and Redis on ARM computers. The launcher uses Redis by default, which is lighter, and gives it the same memory cap as Dragonfly: when the cache is full, it forgets its oldest entries. The container is named `TypeType-Cache` in both cases.
+TypeType supports both. The official install uses Dragonfly on PCs and Redis on ARM computers. This image uses Redis by default, which is lighter, and gives it the same memory cap as Dragonfly: when the cache is full, it forgets its oldest entries. Dragonfly needs 256 MB of memory cap for each of its threads.
 
-Switching between the two only empties the cache.
-
-An external Redis is not supported. The TypeType downloader can only reach a cache
-by host and port, without a password or a database number, and TypeType keys have no
-common prefix, so sharing a Redis with other applications would not be safe. The
-bundled cache keeps nothing on disk and needs no backup.
+Switching between the two only empties the cache. An external Redis is not supported.
 
 ### Using a PostgreSQL you already run
 
@@ -164,16 +158,16 @@ Set `DATABASE_MODE` to `external` and fill in:
 | `DATABASE_USER` | `typetype` | User that owns the databases |
 | `DATABASE_PASSWORD` | empty | Its password |
 
-The launcher then starts no PostgreSQL of its own and checks yours before anything else. If something is missing, it stops and says what.
+The image then starts no PostgreSQL of its own and checks yours before anything else. If something is missing, it stops and says what.
 
 What your PostgreSQL has to offer:
 
 - **Three databases, not one.** Besides the main one, TypeType uses `typetype_downloader` and, with recommendations, `typetype_recommender`. They are created automatically when the user may create databases. Otherwise create them first, owned by that user.
 - **The pgvector extension**, for recommendations only. It has to be installed on the server and added to the `typetype_recommender` database, which only a PostgreSQL administrator (superuser) can do. Either the user you give is one, or an administrator runs the commands below once. Without pgvector, set `RECOMMENDER_ENABLED` to `false`.
-- **PostgreSQL 17** is what TypeType is made for. The launcher warns on another version and goes on.
+- **PostgreSQL 17** is what TypeType is made for. The image warns on another version and goes on.
 - **One TypeType per PostgreSQL server**: the names of the two extra databases are fixed.
 
-The launcher checks all of this on every start and, when something is missing, stops and prints the command to run.
+The image checks all of this on every start and, when something is missing, stops and prints the command to run.
 
 To prepare a server by hand, as a PostgreSQL administrator:
 
@@ -192,17 +186,15 @@ Backups work the same in both cases, as long as your PostgreSQL is not newer tha
 
 ### Any other TypeType setting
 
-Every setting of TypeType can be reached from the settings of this container, without waiting for a new launcher. On Unraid: **Add another Path, Port, Variable, Label or Device**, type Variable.
+Every setting of TypeType can be reached from the settings of this container. On Unraid: **Add another Path, Port, Variable, Label or Device**, type Variable.
 
 | Variable you add | Effect |
 | --- | --- |
-| `TT_ENV_NAME=value` | Writes `NAME=value` to the `.env` file of the stack, for the settings the TypeType documentation tells you to put there |
-| `TT_SERVER_NAME=value` | Gives `NAME=value` to the Server container, for the settings the documentation tells you to set "with a Compose override on typetype-server" |
-| `TT_TOKEN_`, `TT_DOWNLOADER_`, `TT_RECOMMENDER_`, `TT_LIVE_`, `TT_WEB_` | The same for the other containers |
+| `TT_ENV_NAME=value` | Writes `NAME=value` to the `.env` file, for the settings the TypeType documentation tells you to put there |
+| `TT_SERVER_NAME=value` | Gives `NAME=value` to the server, for the settings the documentation tells you to set "with a Compose override on typetype-server" |
+| `TT_TOKEN_`, `TT_DOWNLOADER_`, `TT_RECOMMENDER_`, `TT_LIVE_`, `TT_WEB_` | The same for the other services |
 
-Removing the variable puts the setting back to its TypeType value. A setting the launcher manages itself (the ones of the tables above, and the secrets) cannot be replaced this way.
-
-To change the containers themselves, create `stack/docker-compose.override.yml` in the appdata folder. The launcher adds it last and keeps it across updates. A path on the left side of a volume in that file is a path on the server, not in the launcher.
+Removing the variable puts the setting back to its TypeType value. A setting this image manages itself (the ones of the tables above, and the secrets) cannot be replaced this way.
 
 ## Where the data is
 
@@ -217,87 +209,77 @@ appdata/typetype-aio/
   data/garage-config/       configuration of the download storage
   data/garage-meta/         index of the download storage
   downloads/                download working files
-  stack/                    .env and the Compose files in use
+  stack/                    .env and the official files in use
 ```
 
-Back up the appdata folder, or at least `backups/` and `stack/.env`. These folders hold passwords and keys: do not share them on the network.
+Back up the appdata folder, or at least `backups/` and `stack/.env`. These folders hold passwords and keys: do not share them on the network. A backup is a plain SQL dump made by `pg_dump`.
 
 ## Updates
 
-Update the launcher like any other container. Each image is built for one TypeType version: on its next start, the launcher saves the database to the backups folder, downloads the new TypeType images and recreates what changed. Your data is kept.
+Each image holds one TypeType version. A new image is built automatically, at most a day after each TypeType release: it is started for real, with each cache, and published only if TypeType answers.
 
-A new launcher image is built automatically, at most a day after each TypeType release.
+On Unraid, the Docker tab then shows **update ready** for the container. Apply it, or install the **Auto Update Applications** plugin to have it done for you. On its next start, the container saves the database to the backups folder, then runs the new version. Your data is kept.
 
-The launcher has its own version number, shown on the first line of its log (`launcher 1.0.0`) and by `tt version`. What changed in each launcher version is in [CHANGELOG.md](CHANGELOG.md) and on the [Releases page](https://github.com/killforby/typetype-aio/releases), next to one entry per packaged TypeType version.
+The build stops, and nothing is published, when a TypeType release changes something this image would not follow by itself: a new service, a new volume, or another PostgreSQL generation (the database files of version 17 cannot be read by version 18).
 
-To go back to an earlier version, set `TYPETYPE_VERSION` to it. Read the [rollback page](https://typetype-video.github.io/Docs-TypeType/self-hosting/rollback) of TypeType first: a database that a newer version has already changed may not suit an older one.
+The image has its own version number, shown on the first line of its log and by `tt version`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md) and on the [Releases page](https://github.com/killforby/typetype-aio/releases), next to one entry per packaged TypeType version.
+
+To go back to an earlier TypeType, use the image tag of that version, such as `ghcr.io/killforby/typetype-aio:1.24.1`. Read the [rollback page](https://typetype-video.github.io/Docs-TypeType/self-hosting/rollback) of TypeType first: a database that a newer version has already changed may not suit an older one.
 
 ## Commands
 
 ```bash
-docker exec -it TypeType-AIO tt status          # state of every container
-docker exec -it TypeType-AIO tt logs            # last lines of every log
-docker exec -it TypeType-AIO tt logs -f typetype-server
-docker exec -it TypeType-AIO tt restart         # restart the stack
-docker exec -it TypeType-AIO tt update          # download the images again
-docker exec -it TypeType-AIO tt backup          # save the database now
-docker exec -it TypeType-AIO tt down            # remove the TypeType containers
-docker exec -it TypeType-AIO tt compose ps      # any "docker compose" command
+docker exec -it TypeType-AIO tt status                    # state of every service
+docker exec -it TypeType-AIO tt restart                   # restart every service except the database
+docker exec -it TypeType-AIO tt restart typetype-server   # restart one service
+docker exec -it TypeType-AIO tt backup                    # save the database now
+docker exec -it TypeType-AIO tt version                   # versions of the image and of TypeType
 ```
 
-Restore a backup into a new, empty install with the bundled database:
-
-```bash
-gzip -dc /mnt/user/appdata/typetype-aio/backups/FILE.sql.gz | \
-  docker exec -i TypeType-AIO tt compose exec -T postgres psql -U typetype typetype
-```
+The log of the container holds the log of every service: each line starts with the name of its service, such as `[typetype-server]` or `[postgres]`. The cache is named `[dragonfly]` whichever software runs it.
 
 ## Remove
 
-```bash
-docker exec TypeType-AIO tt down
-```
-
-Then remove the TypeType-AIO container. The data stays in the folders you chose until you delete them.
+Remove the TypeType-AIO container. The data stays in the folders you chose until you delete them.
 
 ## Troubleshooting
 
-- **The page loads but sign-in fails or does nothing.** The address in your browser is not accepted. Compare it with the list in the launcher log and add it to `TYPETYPE_URL`.
+- **The page loads but sign-in fails behind a reverse proxy.** Add the public address to `TYPETYPE_URL`.
 - **Signed out after every reload.** You use plain HTTP with `AUTH_ALLOW_INSECURE_COOKIES=false`. Set it to `auto` or `true`, or use HTTPS.
-- **The start fails with "port is already allocated".** Another container uses the web port. Change `TYPETYPE_WEB_PORT`.
-- **"Some services did not become healthy in time".** The launcher prints the last lines of the services concerned. With recommendations, the first start can simply be slow: `tt status` shows where it stands.
-- **A TypeType container is still running a few seconds after the launcher stopped.** That is expected. The launcher asks them all to stop at once, and Docker finishes the job even if the launcher is gone first. The token service does not stop by itself and is ended after `STOP_TIMEOUT` seconds, as in the official install. A launcher started in the meantime waits for the stop to end before it starts anything.
-- **A container "was stopped by force (code 137)".** Either a stop was still in progress, and the launcher starts it again by itself, or the server ran out of memory.
+- **The start fails with "port is already allocated".** Another container uses the web port. Change it in the template.
+- **"This container still has the settings of TypeType AIO 1".** See [Moving from version 1](#moving-from-version-1).
+- **"The database in this folder was not closed, or is still open".** The containers of version 1 are still there: remove them as in [Moving from version 1](#moving-from-version-1).
+- **A service "stopped (code ...). Starting it again".** The supervisor restarts it by itself, with a growing pause. The lines of that service just above say why it stopped. Code 137 usually means the server ran out of memory.
 - **"Cannot reach PostgreSQL" with an external database.** From a container, the address has to be the IP of the server and the port PostgreSQL is published on. `localhost`, or the name of another container, does not work.
-- **No WebUI link on the launcher icon.** The launcher has no web page of its own. The link is on the `TypeType-Web` container, or type the address.
+- **After an update the container still runs the old version on Unraid.** A restart keeps the old image. Apply the update, or edit the container and click Apply.
 
-## What the launcher changes
+## What this image changes
 
-The official Compose files and scripts are bundled untouched. The launcher adds one generated file, `stack/docker-compose.aio.yml`, which:
+The official images, Compose files and scripts are bundled untouched. Around them:
 
-- stores the data in the folders you chose instead of Docker volumes, so that it survives a new Docker image file and is included in your backups;
-- does not publish the diagnostic ports of Server, Token and Garage on the server, so that they cannot collide with other containers. Only the web port is published;
-- gives the official init script to the init job as its command, because the launcher cannot share a file with it;
-- gives the containers short names, the TypeType icon and the WebUI link in the Unraid Docker tab;
-- hands the settings the official file does not pass on to their container;
-- on Redis, gives the cache a memory cap; with an external database, leaves the bundled PostgreSQL out.
-
-It also generates a random database password on first start, where the official default is a fixed one.
+- the services reach each other on `127.0.0.1` instead of a Docker network, and the Twitch service listens on port 8090 because the server already uses 8080;
+- one line of the web server configuration is changed so that sign-in works on any address and port;
+- the start scripts of PostgreSQL, Redis and Dragonfly are skipped: the supervisor creates the database itself, with the same settings, and starts those programs directly;
+- the diagnostic ports of the server, the token service and the storage are not published. Only the web port is;
+- on Redis, the cache gets a memory cap;
+- a random database password is generated on first start, where the official default is a fixed one.
 
 ## For maintainers
 
-- `Dockerfile` builds the launcher for one TypeType version (`TYPETYPE_VERSION` build argument) and bundles the official stack files of that tag.
-- `rootfs/usr/local/bin/tt` is the launcher and its commands, `rootfs/opt/typetype-aio/lib.sh` its functions.
-- `tests/run.sh PATH-TO-A-TYPETYPE-CHECKOUT` runs the launcher against a fake Docker and checks every generated stack with the real `docker compose config`. The workflow runs it against the version it is about to package: if a TypeType change no longer fits the launcher, the build stops instead of publishing an image that cannot start.
-- `.github/workflows/build.yml` builds and publishes the image: every day when a new TypeType release exists, on a change of the launcher, or by hand. GitHub pauses scheduled workflows of a repository that has seen no activity for 60 days: re-enable it in the Actions tab if that happens.
-- Build locally: `docker build --build-arg TYPETYPE_VERSION=1.24.1 -t typetype-aio:test .`
-- `CHANGELOG.md` holds the launcher version (its first version heading) and the text of the matching GitHub release; `tools/changelog.sh` reads and checks it. Every change of the launcher gets a new version and an entry there.
+- `tools/build.sh [-t IMAGE:TAG] [VERSION]` builds the image for one TypeType version. It reads the official Compose files of that version to find the images, and stops on a change the image would not follow.
+- `Dockerfile` copies each official image whole under `/srv`, on top of the token service image.
+- `rootfs/usr/local/bin/tt` is the supervisor and its commands, `rootfs/opt/typetype-aio/lib.sh` its functions.
+- `tests/smoke.sh IMAGE:TAG` starts the image for real with Redis, then Dragonfly, stops it and starts it again on its data. The workflow runs it before publishing.
+- `.github/workflows/build.yml` builds, tests and publishes the image: every day when a new TypeType release exists, on a change of this repository, or by hand. GitHub pauses scheduled workflows of a repository that has seen no activity for 60 days: re-enable it in the Actions tab if that happens.
+- `CHANGELOG.md` holds the version of the image (its first version heading) and the text of the matching GitHub release; `tools/changelog.sh` reads and checks it.
 - The step-by-step procedure for publishing an update, in French: [MAINTENANCE.md](MAINTENANCE.md).
 
 ## Credits and licenses
 
-TypeType is the work of [Priveetee and the TypeType contributors](https://github.com/TypeType-Video). The launcher downloads their images at run time and does not redistribute them. Each component keeps its own license: see the [list of repositories](https://typetype-video.github.io/Docs-TypeType/project/repositories).
+TypeType is the work of [Priveetee and the TypeType contributors](https://github.com/TypeType-Video). Each component keeps its own license: see the [list of repositories](https://typetype-video.github.io/Docs-TypeType/project/repositories).
 
-The image bundles the Compose files and init scripts of the [TypeType repository](https://github.com/TypeType-Video/TypeType) (MIT). `icon.png` is the TypeType web app icon, from [TypeType-Frontend](https://github.com/TypeType-Video/TypeType-Frontend) (MIT).
+Unlike version 1, this image contains the official images it is made of, unchanged: TypeType (MIT), PostgreSQL with pgvector, Redis, Dragonfly, Garage and the Playwright browser of the token service. Each keeps its own license, and its files are under `/srv` in the image with their license notices. The list of the exact images of a build is in `/opt/typetype-aio/build/images.txt`.
 
-This repository is under the [MIT License](LICENSE).
+`icon.png` is the TypeType web app icon, from [TypeType-Frontend](https://github.com/TypeType-Video/TypeType-Frontend) (MIT).
+
+The scripts of this repository are under the [MIT License](LICENSE).
